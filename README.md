@@ -12,6 +12,8 @@ Redis integration for AsenaJS — a `@Redis` service client, a multi-pod WebSock
 
 **Requirements:** Bun 1.4+, `@asenajs/asena` 0.11+.
 
+> **Bun 1.5 note:** `Bun.redis` automatically replays `subscribe()` channels on reconnect (`psubscribe()` patterns are not restored), fails when subscribing on a RESP2 connection, and retries longer by default when the server is silent or busy. Set `maxRetries` in your Redis config if you need connections to fail faster.
+
 ## Installation
 
 ```bash
