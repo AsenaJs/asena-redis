@@ -508,9 +508,10 @@ describe('RedisMicroserviceTransport', () => {
 
     expect(await caller.send<{ echoed: number }>('order.echo', { n: 1 }, { timeout: 5000 })).toEqual({ echoed: 1 });
 
-    // Sever every pub/sub connection: reply channels die server-side. Bun
-    // reconnects the socket but does NOT replay subscriptions - without the
-    // adapter-level resubscribe, every send after this times out forever.
+    // Sever every pub/sub connection: reply channels die server-side. On Bun
+    // 1.4 the client does NOT replay subscriptions (the adapter replays them);
+    // on Bun >= 1.5 the client replays them automatically. Without recovery,
+    // every send after this times out forever.
     const admin = new BunRedisAdapter(REDIS_URL);
 
     await admin.connect();
