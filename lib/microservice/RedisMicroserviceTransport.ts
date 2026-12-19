@@ -60,13 +60,39 @@ interface PublisherState {
   poisoned: boolean;
 }
 
+const CONNECTION_CLOSED_CODES = new Set([
+  'ERR_REDIS_CONNECTION_CLOSED',
+  'ERR_REDIS_CONNECTION_TIMEOUT',
+  'ERR_REDIS_IDLE_TIMEOUT',
+]);
+
+const NON_CONNECTION_ERROR_CODES = new Set([
+  'ERR_REDIS_AUTHENTICATION_FAILED',
+  'ERR_REDIS_SERVER_ERROR',
+  'ERR_REDIS_INVALID_RESPONSE',
+]);
+
 /**
- * Bun's RedisClient rejects in-flight commands with ERR_REDIS_CONNECTION_CLOSED once it
- * notices the socket is gone; other client libraries phrase the same failure as a plain
- * "Connection closed".
+ * Classifies errors that mean the underlying connection is gone and must be
+ * poisoned and replaced.
+ *
+ * Bun 1.4 used ERR_REDIS_CONNECTION_CLOSED for most connection failures; Bun
+ * 1.5 adds distinct codes for timeouts, idle closes, authentication, and
+ * server/protocol errors (TLS errors carry OpenSSL codes such as EPROTO or
+ * ERR_TLS_*). Auth, TLS, and server errors are NOT connection-closed errors -
+ * they must surface to the caller instead of looping on reconnect. Message text
+ * is only checked as a fallback for other client libraries ("Connection closed").
  */
-const isConnectionClosedError = (error: unknown): boolean => {
+export const isConnectionClosedError = (error: unknown): boolean => {
   if (!(error instanceof Error)) return false;
+
+  const code = (error as { code?: unknown }).code;
+
+  if (typeof code === 'string') {
+    if (CONNECTION_CLOSED_CODES.has(code)) return true;
+
+    if (NON_CONNECTION_ERROR_CODES.has(code) || code === 'EPROTO' || code.startsWith('ERR_TLS_')) return false;
+  }
 
   return error.message.includes('ERR_REDIS_CONNECTION_CLOSED') || error.message.includes('Connection closed');
 };
