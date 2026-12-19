@@ -10,6 +10,13 @@ const RESUBSCRIBE_ATTEMPTS = 3;
 
 const RESUBSCRIBE_RETRY_MS = 100;
 
+/**
+ * Bun >= 1.5 replays SUBSCRIBE automatically on reconnect, so calling
+ * unsubscribe/subscribe from onconnect races its own SUBSCRIBE. On Bun 1.4 the
+ * client never replays, so the adapter replays every tracked channel itself.
+ */
+const BUN_AUTO_RESUBSCRIBE = Bun.semver.satisfies(Bun.version, '>=1.5.0');
+
 export class BunRedisAdapter implements RedisClientAdapter {
   private client: RedisClient;
 
@@ -21,6 +28,9 @@ export class BunRedisAdapter implements RedisClientAdapter {
 
   /** Bumped per reconnect so a superseded replay cannot touch the current one. */
   private replayGeneration?: number;
+
+  /** Overrides {@link BUN_AUTO_RESUBSCRIBE} in unit tests. */
+  private autoResubscribe?: boolean;
 
   private connectListeners?: Set<() => void>;
 
@@ -213,16 +223,19 @@ export class BunRedisAdapter implements RedisClientAdapter {
 
   /**
    * Bun's RedisClient reconnects the socket automatically, but server-side
-   * subscription state dies with the old connection and the client does NOT
-   * replay it (verified: on a raw RedisClient the channel stays at zero
-   * subscribers forever after a single blip). Without this hook one broker
-   * blip silently kills every pub/sub consumer - e.g. the microservice reply
-   * channel - permanently.
+   * subscription state dies with the old connection. On Bun 1.4 the client does
+   * NOT replay it (the channel stays at zero subscribers forever after a
+   * single blip), so this hook replays every tracked channel with
+   * unsubscribe + subscribe. On Bun >= 1.5 the client replays SUBSCRIBE
+   * itself, so replaying here would race it; instead we probe the connection
+   * with PING so onResubscribed only fires once the server has processed the
+   * restored SUBSCRIBE.
    *
-   * The replay costs at least one round trip AFTER the socket reports open,
-   * so `connected` is true for a moment while the channel is still dead.
-   * Subscribers that must not be trusted during that moment listen for
-   * onResubscribed, which fires only once the SUBSCRIBE has been acknowledged.
+   * Either way, restoring the channel costs at least one round trip AFTER the
+   * socket reports open, so `connected` is true for a moment while the channel
+   * is still dead. Subscribers that must not be trusted during that moment
+   * listen for onResubscribed, which fires only once the SUBSCRIBE has been
+   * acknowledged.
    */
   private installResubscribe(): void {
     if (this.resubscribeInstalled) return;
@@ -233,7 +246,55 @@ export class BunRedisAdapter implements RedisClientAdapter {
       const generation = (this.replayGeneration = (this.replayGeneration ?? 0) + 1);
       const entries = [...(this.subscriptions ?? new Map())];
 
+      if (entries.length === 0) return;
+
+      const autoResubscribe = this.autoResubscribe ?? BUN_AUTO_RESUBSCRIBE;
+
       void (async () => {
+        if (autoResubscribe) {
+          for (let attempt = 1; attempt <= RESUBSCRIBE_ATTEMPTS; attempt++) {
+            // A newer connection is already recovering - this generation must
+            // never report readiness for a connection it no longer owns
+            if (generation !== this.replayGeneration) return;
+
+            try {
+              // Bun >= 1.5 queues its own SUBSCRIBE before firing onconnect;
+              // Redis answers commands in order, so a PING reply confirms the
+              // restored SUBSCRIBE commands ahead of it were processed.
+              await this.client.send('PING', []);
+
+              if (generation !== this.replayGeneration) return;
+
+              for (const [channel] of entries) {
+                if (this.subscriptions?.has(channel)) {
+                  this.emitResubscribed(channel);
+                }
+              }
+
+              return;
+            } catch (error) {
+              if (!this.client.connected) return;
+
+              if (attempt === RESUBSCRIBE_ATTEMPTS) {
+                const channels = entries.map(([channel]) => `"${channel}"`).join(', ');
+
+                console.error(
+                  `BunRedisAdapter: could not confirm restored subscription(s) for ${channels} after ${attempt} attempts:`,
+                  error,
+                );
+
+                return;
+              }
+
+              await new Promise<void>((resolve) => {
+                setTimeout(resolve, RESUBSCRIBE_RETRY_MS);
+              });
+            }
+          }
+
+          return;
+        }
+
         for (const [channel, listener] of entries) {
           for (let attempt = 1; attempt <= RESUBSCRIBE_ATTEMPTS; attempt++) {
             // A newer connection is already replaying - this generation must

@@ -15,7 +15,7 @@ import { BunRedisAdapter } from '../../lib/adapter';
  */
 
 interface Call {
-  op: 'subscribe' | 'unsubscribe';
+  op: 'subscribe' | 'unsubscribe' | 'send';
   channel: string;
 }
 
@@ -31,8 +31,24 @@ class FakeRedisClient {
   /** Number of subscribe() calls to fail before letting one through. */
   public failSubscribes = 0;
 
-  /** Resolves the next subscribe() only when released, if set. */
+  /** Number of send() calls to fail before letting one through. */
+  public failSends = 0;
+
+  /** Resolves the next subscribe() or send() only when released, if set. */
   public gate?: { promise: Promise<void>; release: () => void };
+
+  public async send(command: string, args: string[]): Promise<unknown> {
+    if (this.failSends > 0) {
+      this.failSends--;
+      throw new Error('PING failed');
+    }
+
+    if (this.gate) await this.gate.promise;
+
+    this.calls.push({ op: 'send', channel: [command, ...args].join(' ') });
+
+    return ['pong', ''];
+  }
 
   public async subscribe(channel: string, _listener: (message: string) => void): Promise<void> {
     if (this.failSubscribes > 0) {
@@ -56,13 +72,14 @@ class FakeRedisClient {
   }
 }
 
-function buildAdapter(): { adapter: BunRedisAdapter; client: FakeRedisClient } {
+function buildAdapter(autoResubscribe = false): { adapter: BunRedisAdapter; client: FakeRedisClient } {
   // Object.create + client assignment is exactly how duplicate() builds an
   // adapter, so nothing here is a shape the production code never sees.
   const adapter = Object.create(BunRedisAdapter.prototype) as BunRedisAdapter;
   const client = new FakeRedisClient();
 
   (adapter as any).client = client;
+  (adapter as any).autoResubscribe = autoResubscribe;
 
   return { adapter, client };
 }
@@ -230,6 +247,142 @@ describe('BunRedisAdapter subscription replay', () => {
     client.connected = true;
     client.reconnect();
     await waitFor(() => resubscribed.length > 0, 'the replay after the socket came back');
+
+    expect(resubscribed).toEqual(['replies']);
+  });
+});
+
+describe('BunRedisAdapter auto-resubscribe (Bun >= 1.5)', () => {
+  it('does not replay unsubscribe/subscribe and emits resubscribed only after PING resolves', async () => {
+    const { adapter, client } = buildAdapter(true);
+    const events: string[] = [];
+
+    adapter.onConnected(() => events.push('connected'));
+    adapter.onResubscribed((channel) => events.push(`resubscribed:${channel}`));
+
+    await adapter.subscribe('replies', () => {});
+
+    client.gate = gate();
+    client.reconnect();
+    await flush();
+
+    expect(events).toEqual(['connected']);
+
+    client.gate.release();
+    await flush();
+
+    expect(events).toEqual(['connected', 'resubscribed:replies']);
+    expect(client.calls).toEqual([{ op: 'send', channel: 'PING' }]);
+  });
+
+  it('retries a failed PING probe on a live connection', async () => {
+    const { adapter, client } = buildAdapter(true);
+    const resubscribed: string[] = [];
+
+    adapter.onResubscribed((channel) => resubscribed.push(channel));
+
+    await adapter.subscribe('replies', () => {});
+
+    client.failSends = 2;
+    client.reconnect();
+
+    await waitFor(() => resubscribed.length > 0, 'the retried PING probe to resolve');
+
+    expect(resubscribed).toEqual(['replies']);
+    expect(client.calls).toEqual([{ op: 'send', channel: 'PING' }]);
+  });
+
+  it('reports a PING probe it could not complete instead of swallowing it', async () => {
+    const { adapter, client } = buildAdapter(true);
+    const resubscribed: string[] = [];
+    const errors: unknown[][] = [];
+    const spy = spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errors.push(args);
+    });
+
+    adapter.onResubscribed((channel) => resubscribed.push(channel));
+
+    await adapter.subscribe('replies', () => {});
+
+    client.failSends = Number.MAX_SAFE_INTEGER;
+    client.reconnect();
+
+    try {
+      await waitFor(
+        () => errors.some((args) => String(args[0]).includes('could not confirm restored subscription(s)')),
+        'the failed PING probe to be reported',
+      );
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(resubscribed).toEqual([]);
+  });
+
+  it('lets a newer connection supersede a PING probe that is still in flight', async () => {
+    const { adapter, client } = buildAdapter(true);
+    const resubscribed: string[] = [];
+
+    adapter.onResubscribed((channel) => resubscribed.push(channel));
+
+    await adapter.subscribe('replies', () => {});
+
+    const held = gate();
+
+    client.gate = held;
+    client.reconnect();
+    await flush();
+
+    client.gate = undefined;
+    client.reconnect();
+    await flush();
+
+    expect(resubscribed).toEqual(['replies']);
+
+    held.release();
+    await flush();
+
+    expect(resubscribed).toEqual(['replies']);
+  });
+
+  it('skips emitting resubscribed for a channel unsubscribed while the probe was in flight', async () => {
+    const { adapter, client } = buildAdapter(true);
+    const resubscribed: string[] = [];
+
+    adapter.onResubscribed((channel) => resubscribed.push(channel));
+
+    await adapter.subscribe('replies', () => {});
+
+    client.gate = gate();
+    client.reconnect();
+    await flush();
+
+    await adapter.unsubscribe('replies');
+    client.gate.release();
+    await flush();
+
+    expect(resubscribed).toEqual([]);
+  });
+
+  it('stops probing when the socket dies again mid-probe', async () => {
+    const { adapter, client } = buildAdapter(true);
+    const resubscribed: string[] = [];
+
+    adapter.onResubscribed((channel) => resubscribed.push(channel));
+
+    await adapter.subscribe('replies', () => {});
+
+    client.failSends = 1;
+    client.connected = false;
+    client.reconnect();
+
+    await flush(30);
+
+    expect(resubscribed).toEqual([]);
+
+    client.connected = true;
+    client.reconnect();
+    await waitFor(() => resubscribed.length > 0, 'the probe after the socket came back');
 
     expect(resubscribed).toEqual(['replies']);
   });
