@@ -85,6 +85,24 @@ describe('redisRules.recommended', () => {
   it('passes an application that does not use the cache at all', async () => {
     expect(await violations(redisRules.recommended, NO_CACHE)).toEqual([]);
   });
+
+  it('leaves noCachedRouteHandlers out, because an Ergenecore handler returning plain data caches correctly', async () => {
+    @Controller('/plain-data')
+    class PlainDataController {
+      @Cacheable({ key: () => 'all' })
+      @Get('/list')
+      public async list() {
+        return [{ id: 1 }];
+      }
+    }
+
+    const components = [AppRedis, AppCache, PlainDataController];
+
+    expect(await violations(redisRules.recommended, components)).toEqual([]);
+    expect((await violations(noCachedRouteHandlers, components)).map((v) => v.subject)).toEqual([
+      'PlainDataController.list',
+    ]);
+  });
 });
 
 describe('noCachedRouteHandlers', () => {
@@ -327,7 +345,7 @@ describe('cacheServiceResolves', () => {
     expect(await violations(cacheServiceResolves, [InterfaceRedis, AppRedis, AppCache, InterfaceNamed])).toEqual([]);
   });
 
-  it('does not report a component that is not an AsenaRedisService by that name as a match', async () => {
+  it('reports a name only a non-Redis component answers to, because the cache rejects what it resolves', async () => {
     @Service('NotRedis')
     class NotRedis {}
 
@@ -340,6 +358,29 @@ describe('cacheServiceResolves', () => {
     }
 
     expect((await violations(cacheServiceResolves, [AppRedis, AppCache, NotRedis, PointsAtNotRedis])).length).toBe(1);
+  });
+
+  it('reports a key a non-Redis component shares, because the cache takes whichever entry was registered first', async () => {
+    @Service('SharedCounter')
+    @Implements('SharedRedis')
+    class SharedCounter {}
+
+    expect(await summary(cacheServiceResolves, [InterfaceRedis, SharedCounter, AppCache, InterfaceNamed])).toEqual([
+      [
+        'InterfaceNamed.load',
+        "The cache decorator on InterfaceNamed.load names Redis service 'SharedRedis', but SharedCounter also answers to that name and does not extend AsenaRedisService. The container may resolve it first, and every cached call then rejects. Give the Redis service a name nothing else uses.",
+      ],
+    ]);
+  });
+
+  it('accepts a key shared by two Redis services, since whichever comes first is a Redis service', async () => {
+    @Redis({ config, name: 'OtherInterfaceRedis' })
+    @Implements('SharedRedis')
+    class OtherInterfaceRedis extends AsenaRedisService {}
+
+    expect(
+      await violations(cacheServiceResolves, [InterfaceRedis, OtherInterfaceRedis, AppCache, InterfaceNamed]),
+    ).toEqual([]);
   });
 
   it('passes an application without cache decorators', async () => {

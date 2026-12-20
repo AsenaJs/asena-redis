@@ -68,6 +68,10 @@ const names = (components: readonly ArchComponent[]): string =>
  * Detection: a method carrying `@Cacheable` or `@CachePut` metadata (inherited ones included) that
  * is the handler of a route of its own controller.
  *
+ * Opt-in, not part of {@link redisRules}`.recommended`: it applies when handlers answer with
+ * `context.send()`. On Ergenecore a handler may return plain data instead, which the adapter turns
+ * into a JSON response; such a handler with an explicit `key` caches correctly and is still reported.
+ *
  * @example
  * ```typescript
  * import { loadArchProject } from '@asenajs/asena/arch';
@@ -218,7 +222,8 @@ export const singleRedisCache = (app: ArchProject): ArchRule =>
  * therefore passes the boot and rejects calls in production. The `redis` option resolves nearest
  * level first (method decorator, then `@CacheConfig`, then `@RedisCache`) and must then:
  * - when set, name a component extending `AsenaRedisService`, by registered name or
- *   `@Implements` key;
+ *   `@Implements` key, that no other component answers to: the cache takes the first entry
+ *   registered under the name, and registration order is not known statically;
  * - when unset everywhere, find exactly one component extending `AsenaRedisService`.
  *
  * The rule sees the components of the architecture model only: a `@Redis` service registered by
@@ -236,10 +241,8 @@ export const singleRedisCache = (app: ArchProject): ArchRule =>
 export const cacheServiceResolves = (app: ArchProject): ArchRule =>
   app
     .rule('cache decorators resolve to one Redis service', cachedMethods(app), (method) => {
-      const services = app
-        .components()
-        .that('extends AsenaRedisService', (component) => component.Class.prototype instanceof AsenaRedisService)
-        .toArray();
+      const components = app.components().toArray();
+      const services = components.filter((component) => component.Class.prototype instanceof AsenaRedisService);
       const classLevel = chainedOptions(CACHE_CONFIG_KEY, method.component.Class);
       const appLevels = redisCacheClasses(app)
         .toArray()
@@ -255,11 +258,22 @@ export const cacheServiceResolves = (app: ArchProject): ArchRule =>
           const name = options.redis ?? classLevel.redis ?? appLevel.redis;
 
           if (name !== undefined) {
-            if (!services.some((service) => service.name === name || service.interfaces.includes(name))) {
+            const answering = components.filter(
+              (component) => component.name === name || component.interfaces.includes(name),
+            );
+            const others = answering.filter((component) => !services.includes(component));
+
+            if (answering.length === others.length) {
               messages.add(
                 `The cache decorator on ${methodName(method)} names Redis service '${name}', but no component ` +
                   `extending AsenaRedisService is registered under that name, so every cached call rejects. ` +
                   `Point 'redis' at a @Redis service.`,
+              );
+            } else if (others.length > 0) {
+              messages.add(
+                `The cache decorator on ${methodName(method)} names Redis service '${name}', but ${names(others)} ` +
+                  `also answers to that name and does not extend AsenaRedisService. The container may resolve it ` +
+                  `first, and every cached call then rejects. Give the Redis service a name nothing else uses.`,
               );
             }
           } else if (services.length === 0) {
@@ -362,15 +376,14 @@ export const cachedComponentsOutsidePostProcessors = (app: ArchProject): ArchRul
  */
 export const redisRules = {
   /**
-   * Every rule in this pack: {@link noCachedRouteHandlers}, {@link noCacheableWithCachePut},
-   * {@link redisCacheDeclared}, {@link singleRedisCache}, {@link cacheServiceResolves} and
-   * {@link cachedComponentsOutsidePostProcessors}.
+   * {@link noCacheableWithCachePut}, {@link redisCacheDeclared}, {@link singleRedisCache},
+   * {@link cacheServiceResolves} and {@link cachedComponentsOutsidePostProcessors}.
+   * {@link noCachedRouteHandlers} is opt-in: add it when route handlers answer with `context.send()`.
    *
    * @param app - Loaded architecture project
    * @returns The recommended Redis rules
    */
   recommended: (app: ArchProject): ArchRule[] => [
-    noCachedRouteHandlers(app),
     noCacheableWithCachePut(app),
     redisCacheDeclared(app),
     singleRedisCache(app),
