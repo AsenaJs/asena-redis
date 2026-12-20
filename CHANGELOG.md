@@ -1,5 +1,11 @@
 # @asenajs/asena-redis
 
+## 4.2.0
+
+### Minor Changes
+
+- 346c796: Add `@asenajs/asena-redis/arch` architecture rules
+
 ## 4.1.2
 
 ### Patch Changes
