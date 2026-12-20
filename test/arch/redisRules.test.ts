@@ -373,14 +373,19 @@ describe('cacheServiceResolves', () => {
     ]);
   });
 
-  it('accepts a key shared by two Redis services, since whichever comes first is a Redis service', async () => {
+  it('reports a key shared by two Redis services, because registration order decides which one holds the cache', async () => {
     @Redis({ config, name: 'OtherInterfaceRedis' })
     @Implements('SharedRedis')
     class OtherInterfaceRedis extends AsenaRedisService {}
 
     expect(
-      await violations(cacheServiceResolves, [InterfaceRedis, OtherInterfaceRedis, AppCache, InterfaceNamed]),
-    ).toEqual([]);
+      await summary(cacheServiceResolves, [InterfaceRedis, OtherInterfaceRedis, AppCache, InterfaceNamed]),
+    ).toEqual([
+      [
+        'InterfaceNamed.load',
+        "The cache decorator on InterfaceNamed.load names Redis service 'SharedRedis', but 2 Redis services answer to that name (InterfaceRedis, OtherInterfaceRedis), so registration order decides which one holds the cache. Give the intended Redis service a name nothing else uses.",
+      ],
+    ]);
   });
 
   it('passes an application without cache decorators', async () => {

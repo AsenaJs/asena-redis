@@ -275,6 +275,12 @@ export const cacheServiceResolves = (app: ArchProject): ArchRule =>
                   `also answers to that name and does not extend AsenaRedisService. The container may resolve it ` +
                   `first, and every cached call then rejects. Give the Redis service a name nothing else uses.`,
               );
+            } else if (answering.length > 1) {
+              messages.add(
+                `The cache decorator on ${methodName(method)} names Redis service '${name}', but ${answering.length} ` +
+                  `Redis services answer to that name (${names(answering)}), so registration order decides which one ` +
+                  `holds the cache. Give the intended Redis service a name nothing else uses.`,
+              );
             }
           } else if (services.length === 0) {
             messages.add(
